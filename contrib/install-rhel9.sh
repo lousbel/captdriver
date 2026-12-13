@@ -8,6 +8,9 @@
 # printer through CUPS' own usb backend. No ccpd daemon and no ccp backend are
 # involved, so the 2017 Canon CAPT packages are not needed.
 #
+# With --share it also publishes the queue on the LAN for phones/tablets (AirPrint), using
+# Avahi instead of CUPS' own DNS-SD announcements.
+#
 # Licensed under the GNU General Public License Version 3, like captdriver.
 #
 # Usage: sudo contrib/install-rhel9.sh [options]
@@ -27,6 +30,7 @@ TEST_PRINT=0
 DRY_RUN=0
 UNINSTALL=0
 KEEP_STALE=0
+SHARE=0
 
 # ---------------------------------------------------------------- helpers ---
 say()  { printf '%s\n' "$*"; }
@@ -55,6 +59,7 @@ Options:
       --no-default    do not make the queue the system default
       --skip-tests    skip "make check"
       --test          print a test page when done
+      --share         share the queue on the LAN for phones/tablets (AirPrint)
       --keep-stale    leave existing ccp:// queues enabled
       --dry-run       print commands instead of running them
       --uninstall     remove the queue and the installed filter
@@ -74,6 +79,7 @@ while [ $# -gt 0 ]; do
 	--no-default)    SET_DEFAULT=0; shift ;;
 	--skip-tests)    RUN_TESTS=0;   shift ;;
 	--test)          TEST_PRINT=1;  shift ;;
+	--share)         SHARE=1;       shift ;;
 	--keep-stale)    KEEP_STALE=1;  shift ;;
 	--dry-run)       DRY_RUN=1;     shift ;;
 	--uninstall)     UNINSTALL=1;   shift ;;
@@ -115,7 +121,14 @@ if [ "$UNINSTALL" -eq 1 ]; then
 	command -v cups-config >/dev/null || die "cups-config not found; nothing to remove"
 	serverbin=$(cups-config --serverbin)
 	run rm -f "$serverbin/filter/rastertocapt"
+	avahi_file="/etc/avahi/services/captdriver-${QUEUE_NAME}.service"
+	if [ -f "$avahi_file" ]; then
+		step "Removing the AirPrint advertisement"
+		run rm -f "$avahi_file"
+		run systemctl restart avahi-daemon || true
+	fi
 	say "Done. The old Canon ccp:// queues were not touched; re-enable them with 'cupsenable' if needed."
+	say "The firewall keeps ipp/mdns open (other services may rely on them)."
 	exit 0
 fi
 
@@ -227,11 +240,17 @@ step "Creating/updating the print queue"
 if lpstat -v "$QUEUE_NAME" >/dev/null 2>&1; then
 	say "queue $QUEUE_NAME exists - updating it"
 fi
+if [ "$SHARE" -eq 1 ]; then
+	SHARED=true
+else
+	SHARED=false
+fi
+
 run lpadmin -p "$QUEUE_NAME" -E \
 	-v "$DEVICE_URI" \
 	-P "$MODEL_PPD_PATH" \
 	-D "Canon $MODEL (captdriver)" \
-	-o printer-is-shared=false \
+	-o printer-is-shared="$SHARED" \
 	-o printer-error-policy=retry-job
 run cupsenable "$QUEUE_NAME"
 run cupsaccept "$QUEUE_NAME"
@@ -239,6 +258,85 @@ run cupsaccept "$QUEUE_NAME"
 if [ "$SET_DEFAULT" -eq 1 ]; then
 	step "Setting $QUEUE_NAME as the system default"
 	run lpadmin -d "$QUEUE_NAME"
+fi
+
+# ------------------------------------------------------------------ sharing --
+CUPSD_CONF=/etc/cups/cupsd.conf
+AVAHI_FILE=/etc/avahi/services/captdriver-${QUEUE_NAME}.service
+
+if [ "$SHARE" -eq 1 ]; then
+	step "Sharing $QUEUE_NAME on the LAN (AirPrint / IPP Everywhere)"
+
+	if command -v firewall-cmd >/dev/null; then
+		if firewall-cmd --state >/dev/null 2>&1; then
+			run firewall-cmd --permanent --add-service=ipp --add-service=mdns
+			run firewall-cmd --reload
+		else
+			say "firewalld is not running - nothing to open"
+		fi
+	else
+		warn "firewall-cmd not found; make sure TCP 631 and UDP 5353 are reachable from the phone"
+	fi
+
+	# When CUPS announces the queue itself and Avahi also announces it, Avahi
+	# loses with "Local name collision" and silently drops our service group -
+	# which is exactly the group that carries the AirPrint keys (URF=...).
+	# So CUPS announces nothing and Avahi announces everything.
+	if ! grep -q '^BrowseLocalProtocols' "$CUPSD_CONF"; then
+		run sed -i '/^Browsing /a BrowseLocalProtocols none' "$CUPSD_CONF"
+	elif ! grep -q '^BrowseLocalProtocols none' "$CUPSD_CONF"; then
+		say "disabling CUPS' own dnssd announcements (Avahi announces instead)"
+		run sed -i 's/^BrowseLocalProtocols .*/BrowseLocalProtocols none/' "$CUPSD_CONF"
+	else
+		say "CUPS dnssd announcements already off"
+	fi
+
+	if [ "$DRY_RUN" -eq 1 ]; then
+		printf 'would write %s\n' "$AVAHI_FILE"
+	else
+		uuid=$(sed -n "/<\(Default\)\?Printer $QUEUE_NAME>/,/<\/\(Default\)\?Printer>/p" /etc/cups/printers.conf \
+			| sed -n 's/^UUID urn:uuid:\(.*\)$/\1/p')
+		[ -n "$uuid" ] || uuid=$(cat /proc/sys/kernel/random/uuid)
+		tmp_avahi=$(mktemp)
+		cat >"$tmp_avahi" <<EOF
+<?xml version="1.0" standalone='no'?><!--*-nxml-*-->
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<!-- Written by captdriver install-rhel9.sh when sharing is enabled. -->
+<service-group>
+  <name replace-wildcards="yes">Canon $MODEL (captdriver) @ %h</name>
+  <service>
+    <type>_ipp._tcp</type>
+    <subtype>_universal._sub._ipp._tcp</subtype>
+    <port>631</port>
+    <txt-record>txtvers=1</txt-record>
+    <txt-record>qtotal=1</txt-record>
+    <txt-record>rp=printers/$QUEUE_NAME</txt-record>
+    <txt-record>ty=Canon $MODEL (captdriver)</txt-record>
+    <txt-record>product=(LBP2900/LBP3000 r2c)</txt-record>
+    <txt-record>adminurl=http://$(hostname -s).local:631/printers/$QUEUE_NAME</txt-record>
+    <txt-record>pdl=application/pdf,application/postscript</txt-record>
+    <txt-record>URF=none</txt-record>
+    <txt-record>UUID=$uuid</txt-record>
+    <txt-record>Color=F</txt-record>
+    <txt-record>Duplex=F</txt-record>
+    <txt-record>Copies=T</txt-record>
+    <txt-record>Collate=T</txt-record>
+    <txt-record>printer-state=3</txt-record>
+  </service>
+</service-group>
+EOF
+		install -m 644 -o root -g root "$tmp_avahi" "$AVAHI_FILE"
+		rm -f "$tmp_avahi"
+		if command -v xmllint >/dev/null && ! xmllint --noout "$AVAHI_FILE"; then
+			die "$AVAHI_FILE is not valid XML; Avahi would silently ignore it"
+		fi
+		say "wrote $AVAHI_FILE"
+	fi
+
+	# restart, not reload: a reload keeps the record Avahi already registered
+	# under the old name and fails with "Local name collision" again
+	run systemctl restart cups
+	run systemctl restart avahi-daemon
 fi
 
 # ------------------------------------------------ disable stale ccp queues ---
@@ -274,6 +372,20 @@ PPD_OK=$(grep -c 'rastertocapt' "/etc/cups/ppd/$QUEUE_NAME.ppd" 2>/dev/null || t
 printf 'PPD_OK=%s\n' "$PPD_OK"
 printf 'DEVICE_OK=%s\n' "$(lpstat -v "$QUEUE_NAME" 2>/dev/null | grep -c 'usb://' || true)"
 
+if [ "$SHARE" -eq 1 ]; then
+	if command -v avahi-browse >/dev/null; then
+		# mDNS caches need a moment after avahi-daemon restarts
+		airprint=0
+		for _ in 1 2 3 4 5; do
+			airprint=$(timeout 10 avahi-browse -rtp _ipp._tcp 2>/dev/null | grep -c 'URF=none' || true)
+			[ "$airprint" -gt 0 ] && break
+			sleep 3
+		done
+		printf 'AIRPRINT_OK=%s\n' "$airprint"
+		[ "$airprint" -gt 0 ] || warn "no AirPrint advertisement seen; check 'systemctl status avahi-daemon'"
+	fi
+fi
+
 if [ "$TEST_PRINT" -eq 1 ]; then
 	step "Sending a test page"
 	testpage=/usr/share/cups/data/default-testpage.pdf
@@ -291,6 +403,19 @@ Done. Print with:
 Filter:  $SERVERBIN/filter/rastertocapt
 Queue:   $QUEUE_NAME ($DEVICE_URI)
 PPD:     /etc/cups/ppd/$QUEUE_NAME.ppd
+EOF
+
+if [ "$SHARE" -eq 1 ]; then
+	cat <<EOF
+
+Shared on the LAN as "Canon $MODEL (captdriver)":
+  iOS/iPadOS  Share -> Print -> pick the printer (no app needed)
+  Android     Mopria Print Service, or Print in Chrome
+  Other       add ipp://$(hostname -I | awk '{print $1}'):631/printers/$QUEUE_NAME
+EOF
+fi
+
+cat <<EOF
 
 Troubleshooting: contrib/README-RHEL9.md
 EOF

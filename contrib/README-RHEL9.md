@@ -55,6 +55,7 @@ back-channel desync will still abort jobs there. Use the tree this document live
 | `--no-default` | do not make the queue the system default |
 | `--skip-tests` | skip `make check` |
 | `--test` | print a test page afterwards |
+| `--share` | share the queue on the LAN for phones/tablets (AirPrint) |
 | `--keep-stale` | leave existing `ccp://` queues enabled |
 | `--dry-run` | print the commands instead of running them |
 | `--uninstall` | remove the queue and the installed filter |
@@ -74,6 +75,37 @@ place. Use `--dry-run` first if you want to see what it would touch.
    accepts it, and optionally makes it the default.
 7. Disables (does not delete) any queue that still points at `ccp://`, so jobs cannot land on the
    broken driver by accident.
+8. With `--share`: opens `ipp`/`mdns` in the firewall, turns off CUPS' own DNS-SD announcements,
+   writes `/etc/avahi/services/captdriver-<queue>.service` with the AirPrint keys and restarts
+   `cups` and `avahi-daemon`.
+
+## Sharing the printer with phones and tablets
+
+The LBP3000 is USB-only, so a phone cannot talk to it directly: it prints *through* this machine.
+CUPS already listens on port 631; what a phone needs on top is discovery plus the AirPrint keys.
+
+```sh
+sudo contrib/install-rhel9.sh --share        # add to an existing install
+```
+
+That is enough for iOS/iPadOS (Share → Print → pick **Canon LBP3000 (captdriver)**), Android with
+Mopria Print Service (or *Print* in Chrome), and any other IPP client pointed at
+`ipp://<host>:631/printers/LBP3000-capt`.
+
+Two details that are easy to get wrong by hand:
+
+- **Only one mDNS announcer.** If CUPS announces the queue itself (`BrowseLocalProtocols dnssd`)
+  *and* the Avahi service file exists, Avahi loses with `Local name collision` and drops the whole
+  service group — including the AirPrint keys. So `--share` sets `BrowseLocalProtocols none` and
+  lets Avahi be the only announcer. Restart `avahi-daemon` (not just reload) after changing the
+  file, otherwise the old registration is still cached.
+- **`URF=none` on purpose.** Advertising no Apple raster support makes iOS send PDF, which CUPS
+  turns into raster with `pdftoraster` and hands to `rastertocapt`. Advertising a raster format
+  the driver does not implement would make phones send pages that never print.
+
+Anyone on the same network can print to a shared queue, and admin operations still ask for a
+`@SYSTEM` password. To stop sharing: `sudo contrib/install-rhel9.sh --uninstall` (removes the
+queue, filter and advertisement).
 
 ## Manual install
 
@@ -111,6 +143,10 @@ lpstat -p -d                  # LBP3000-capt should be idle and the default
 lpstat -v LBP3000-capt        # must show usb://Canon/LBP3000?serial=...
 grep cupsFilter /etc/cups/ppd/LBP3000-capt.ppd     # ... rastertocapt
 lp -d LBP3000-capt /usr/share/cups/data/default-testpage.pdf
+
+# with --share
+avahi-browse -rt _ipp._tcp | grep URF=none         # phone-visible advertisement
+lp -h <lan-ip>:631 -d LBP3000-capt FILE            # print the way a phone does
 ```
 
 A healthy job looks like this in the log (`sudo journalctl -u cups -f`): the filter reports
