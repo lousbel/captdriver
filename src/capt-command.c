@@ -84,20 +84,56 @@ static void capt_send_buf(void)
 	}
 }
 
+/*
+ * Read exactly as many bytes as the caller asked for, unless the printer goes
+ * quiet. cupsBackChannelRead() is allowed to return a short count, and a short
+ * count in the middle of a reply desynchronizes the command stream.
+ */
 static void capt_recv_buf(size_t offset, size_t expected)
 {
-	ssize_t size;
 	if (offset + expected > sizeof(capt_iobuf)) {
 		fprintf(stderr, "ALERT: bug in CAPT driver, input buffer overflow\n");
 		exit(1);
 	}
 	fprintf(stderr, "DEBUG: CAPT: waiting for %u bytes\n", (unsigned) expected);
-	size = cupsBackChannelRead((char *) capt_iobuf + offset, expected, 15.0);
-	if (size < 0) {
-		fprintf(stderr, "ERROR: CAPT: no reply from printer\n");
-		exit(1);
+	capt_iosize = offset;
+	while (capt_iosize - offset < expected) {
+		size_t want = expected - (capt_iosize - offset);
+		ssize_t size = cupsBackChannelRead((char *) capt_iobuf + capt_iosize, want, 15.0);
+		if (size < 0) {
+			fprintf(stderr, "ERROR: CAPT: no reply from printer\n");
+			exit(1);
+		}
+		if (size == 0)
+			break; /* printer went quiet, let the caller resync */
+		capt_iosize += size;
 	}
-	capt_iosize = offset + size;
+}
+
+/*
+ * Throw away anything the printer sent while no one was listening. A failed or
+ * cancelled job can leave the tail of a status reply in the USB back channel;
+ * the next job would then read it as if it were the answer to its first
+ * command and abort with "bad reply from printer".
+ */
+void capt_drain_input(void)
+{
+	uint8_t tmp[256];
+	int i;
+
+	for (i = 0; i < 64; ++i) {
+		ssize_t size = cupsBackChannelRead((char *) tmp, sizeof(tmp), 0.2);
+		if (size <= 0)
+			return;
+		if (debug) {
+			size_t j;
+			fprintf(stderr, "DEBUG: CAPT: discarding %u stale byte(s):",
+					(unsigned) size);
+			for (j = 0; j < (size_t) size; ++j)
+				fprintf(stderr, " %02X", tmp[j]);
+			fprintf(stderr, "\n");
+		}
+	}
 }
 
 const char *capt_identify(void)
@@ -143,33 +179,54 @@ void capt_send(uint16_t cmd, const void *buf, size_t size)
 	capt_send_buf();
 }
 
+#define CAPT_RECV_RETRIES 3
+
 void capt_sendrecv(uint16_t cmd, const void *buf, size_t size, void *reply, size_t *reply_size)
 {
-	capt_send(cmd, buf, size);
-	capt_recv_buf(0, 6);
-	if (capt_iosize != 6 || WORD(capt_iobuf[0], capt_iobuf[1]) != cmd) {
-		fprintf(stderr, "ERROR: CAPT: bad reply from printer, "
-				"expected %02X %02X xx xx xx xx, got", LO(cmd), HI(cmd));
-		capt_debug_buf("ERROR", 6);
-		exit(1);
-	}
-	while (1) {
-		if (WORD(capt_iobuf[2], capt_iobuf[3]) == capt_iosize)
-			break;
-		if (BCD(capt_iobuf[2], capt_iobuf[3]) == capt_iosize)
-			break;
-		/* block at 64 byte boundary is not the last one */
-		if (WORD(capt_iobuf[2], capt_iobuf[3]) > capt_iosize && capt_iosize % 64 == 6) {
-			capt_recv_buf(capt_iosize, WORD(capt_iobuf[2], capt_iobuf[3]) - capt_iosize);
-			continue;
+	unsigned attempt;
+
+	for (attempt = 1; ; ++attempt) {
+		bool ok = true;
+
+		capt_send(cmd, buf, size);
+		capt_recv_buf(0, 6);
+		if (capt_iosize != 6 || WORD(capt_iobuf[0], capt_iobuf[1]) != cmd) {
+			fprintf(stderr, "WARNING: CAPT: bad reply from printer, "
+					"expected %02X %02X xx xx xx xx, got",
+					LO(cmd), HI(cmd));
+			capt_debug_buf("WARNING", 6);
+			ok = false;
 		}
-		/* we should never get here */
-		fprintf(stderr, "ERROR: CAPT: bad reply from printer, "
-				"expected size %02X %02X, got %02X %02X\n",
-				capt_iobuf[2], capt_iobuf[3], LO(capt_iosize), HI(capt_iosize));
-		capt_debug_buf("ERROR", capt_iosize);
-		exit(1);
+		while (ok) {
+			if (WORD(capt_iobuf[2], capt_iobuf[3]) == capt_iosize)
+				break;
+			if (BCD(capt_iobuf[2], capt_iobuf[3]) == capt_iosize)
+				break;
+			/* block at 64 byte boundary is not the last one */
+			if (WORD(capt_iobuf[2], capt_iobuf[3]) > capt_iosize
+					&& capt_iosize % 64 == 6) {
+				capt_recv_buf(capt_iosize,
+						WORD(capt_iobuf[2], capt_iobuf[3]) - capt_iosize);
+				continue;
+			}
+			fprintf(stderr, "WARNING: CAPT: bad reply from printer, "
+					"declared size %u, received %u\n",
+					(unsigned) WORD(capt_iobuf[2], capt_iobuf[3]),
+					(unsigned) capt_iosize);
+			capt_debug_buf("WARNING", capt_iosize);
+			ok = false;
+		}
+		if (ok)
+			break;
+		if (attempt >= CAPT_RECV_RETRIES) {
+			fprintf(stderr, "ERROR: CAPT: printer does not answer command "
+					"%02X %02X, giving up\n", LO(cmd), HI(cmd));
+			exit(1);
+		}
+		fprintf(stderr, "DEBUG: CAPT: resynchronizing and retrying the command\n");
+		capt_drain_input();
 	}
+
 	if (debug) {
 		fprintf(stderr, "DEBUG: CAPT: recv ");
 		capt_debug_buf("DEBUG", capt_iosize);

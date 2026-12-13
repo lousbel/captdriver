@@ -20,6 +20,7 @@
 #include "std.h"
 #include "printer.h"
 #include "paper.h"
+#include "capt-command.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -233,6 +234,10 @@ static void do_cancel(int s)
 static void do_print(int fd)
 {
 	bool in_job = false;
+
+	/* a previous job may have left part of a reply in the back channel */
+	capt_drain_input();
+
 	ops = printer_detect();
 
 	if (ops->alloc_state)
