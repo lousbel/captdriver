@@ -32,13 +32,17 @@ printer. There is no driver daemon, no `ccpd`, no `ccp` backend.
 
 ```sh
 sudo dnf install -y git gcc make
-git clone https://github.com/mounaiban/captdriver.git
+git clone https://github.com/mounaiban/captdriver.git   # or: cd ~/gitprojects/captdriver
 cd captdriver
 sudo contrib/install-rhel9.sh --test
 ```
 
 `--test` prints the CUPS test page when the queue is ready. Drop it if you would rather print
 your own file.
+
+Note that the resync fix described under *Local changes* is not upstream yet: cloning
+`mounaiban/captdriver` gives you the installer only if you copy `contrib/` across, and the
+back-channel desync will still abort jobs there. Use the tree this document lives in.
 
 ## Options
 
